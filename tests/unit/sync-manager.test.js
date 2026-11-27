@@ -130,4 +130,34 @@ describe('SyncManager', () => {
     localStorage.setItem('alerta_urbana_reports_v1', '{no es json');
     assert.deepEqual(sm.getReports(), []);
   });
+
+  test('reportes creados consecutivamente generan IDs únicos sin colisión', async () => {
+    sm.setForceOfflineMode(true);
+    const [r1, r2] = await Promise.all([sm.createReport(payload()), sm.createReport(payload())]);
+    assert.notEqual(r1.id, r2.id);
+    assert.equal(sm.getReports().length, 2);
+  });
+
+  test('saveReportsList maneja QuotaExceededError purgando multimedia sin romper el flujo', () => {
+    const bigDataUrl = 'data:video/mp4;base64,' + 'A'.repeat(250000);
+    const reports = [{ id: 'AU-BIG', media: { type: 'video', dataUrl: bigDataUrl } }];
+    const storageProto = Object.getPrototypeOf(localStorage);
+    const origSetItem = storageProto.setItem;
+    let calls = 0;
+    storageProto.setItem = function (k, v) {
+      calls += 1;
+      if (v.length > 200000) throw new Error('QuotaExceededError');
+      return origSetItem.call(this, k, v);
+    };
+    try {
+      sm.saveReportsList(reports);
+      const saved = sm.getReports();
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].media.dataUrl, null);
+      assert.equal(saved[0].media.purgedForSpace, true);
+      assert.ok(calls >= 2);
+    } finally {
+      storageProto.setItem = origSetItem;
+    }
+  });
 });

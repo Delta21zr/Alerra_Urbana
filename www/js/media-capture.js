@@ -108,10 +108,16 @@ export class MediaCaptureService {
       if (this.isNativeCameraAvailable()) {
         const perms = await this.checkPermissions();
         const neededPerm = sourceMode === 'CAMERA' ? perms.camera : perms.photos;
-        if (neededPerm !== 'granted') {
+        const isPermOk = (val) => val === 'granted' || (sourceMode === 'PHOTOS' && val === 'limited');
+        if (!isPermOk(neededPerm)) {
           const req = await this.requestPermissions();
-          if (!req.granted && sourceMode === 'CAMERA' && req.camera === 'denied') {
-            throw new Error('PERMISSION_DENIED: Permiso de cámara rechazado en Android.');
+          const grantedPerm = sourceMode === 'CAMERA' ? req.camera : req.photos;
+          if (!isPermOk(grantedPerm)) {
+            throw new Error(
+              sourceMode === 'CAMERA'
+                ? 'PERMISSION_DENIED: Permiso de cámara rechazado en Android.'
+                : 'PERMISSION_DENIED: Permiso de galería rechazado en Android.'
+            );
           }
         }
 

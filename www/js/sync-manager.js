@@ -89,21 +89,32 @@ export class SyncManager {
       localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(reports));
     } catch (err) {
       console.error('[SyncManager] Error al guardar lista de reportes (posible cuota excedida):', err);
-      // Si el almacenamiento local se llena por videos grandes, conservar metadatos multimedia ligeros
-      const lightReports = reports.map((r, idx) => {
-        if (idx > 6 && r.media && r.media.dataUrl && r.media.dataUrl.length > 200000) {
-          return {
-            ...r,
-            media: {
-              ...r.media,
-              dataUrl: null,
-              purgedForSpace: true
-            }
-          };
+      // 1er intento: conservar evidencia reciente y purgar media pesada en reportes antiguos
+      const stripMedia = (list, keepFirstCount) =>
+        list.map((r, idx) => {
+          if (idx >= keepFirstCount && r.media && r.media.dataUrl && r.media.dataUrl.length > 200000) {
+            return {
+              ...r,
+              media: {
+                ...r.media,
+                dataUrl: null,
+                purgedForSpace: true
+              }
+            };
+          }
+          return r;
+        });
+
+      try {
+        localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(stripMedia(reports, 6)));
+      } catch (_) {
+        try {
+          // 2do intento: purgar dataUrl pesado en todos los reportes sin perder los metadatos
+          localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(stripMedia(reports, 0)));
+        } catch (finalErr) {
+          console.error('[SyncManager] No se pudo persistir reportes tras purgar multimedia:', finalErr);
         }
-        return r;
-      });
-      localStorage.setItem(STORAGE_KEYS.REPORTS, JSON.stringify(lightReports));
+      }
     }
   }
 
@@ -130,7 +141,8 @@ export class SyncManager {
    */
   async createReport(payload) {
     const nowIso = new Date().toISOString();
-    const reportId = `AU-${Date.now().toString().slice(-6)}`;
+    const uniqueSuffix = Math.random().toString(36).slice(2, 5).toUpperCase();
+    const reportId = `AU-${Date.now().toString().slice(-6)}-${uniqueSuffix}`;
 
     const newReport = {
       id: reportId,
@@ -158,7 +170,7 @@ export class SyncManager {
     // Encolar acción para sincronización
     const queue = this.getSyncQueue();
     queue.push({
-      queueId: `Q-${Date.now()}`,
+      queueId: `Q-${Date.now()}-${uniqueSuffix}`,
       action: 'CREATE_REPORT',
       reportId: newReport.id,
       queuedAt: nowIso

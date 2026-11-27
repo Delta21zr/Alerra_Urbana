@@ -71,4 +71,11 @@ describe('MediaCaptureService', () => {
     svc.clearMedia();
     assert.equal(svc.currentMedia, null);
   });
+
+  test('capturePhoto rechaza si cámara es denegada aunque galería esté concedida', async () => {
+    window.Capacitor.Plugins.Camera.checkPermissions = async () => ({ camera: 'prompt', photos: 'granted' });
+    window.Capacitor.Plugins.Camera.requestPermissions = async () => ({ camera: 'denied', photos: 'granted' });
+    await assert.rejects(svc.capturePhoto('CAMERA', gps), (e) => e.errorType === 'CAMERA_PERMISSION_DENIED');
+    assert.equal(native.state.calls.getPhoto, 0);
+  });
 });

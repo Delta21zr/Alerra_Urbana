@@ -9,16 +9,21 @@ import { GeolocationService } from './geolocation.js';
 import { MediaCaptureService } from './media-capture.js';
 import { ProximityEngine, INCIDENT_CATEGORIES } from './proximity-engine.js';
 import { SyncManager } from './sync-manager.js';
+import { ContextRulesEngine } from './context-rules.js';
 
 export class AlertaUrbanaApp {
   constructor() {
     this.geoService = new GeolocationService();
     this.mediaService = new MediaCaptureService();
     this.proximityEngine = new ProximityEngine(35);
+    this.contextRules = new ContextRulesEngine();
+    this.contextEvaluation = null;
+    this.simulatedContext = null;
     this.syncManager = new SyncManager((syncStatus) => this.renderSyncStatus(syncStatus));
 
     this.selectedCategory = 'bache';
     this.isMapOpen = false;
+    this.isSubmitting = false;
     this.activeTab = 'reportar';
   }
 
@@ -196,6 +201,20 @@ export class AlertaUrbanaApp {
         const type = btn.getAttribute('data-sim-error');
         this.triggerSimulatedError(type);
       });
+    });
+
+    // Simulador de reglas dependientes del contexto
+    document.querySelectorAll('.sim-context-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const scenario = btn.getAttribute('data-sim-context');
+        this.triggerSimulatedContext(scenario);
+      });
+    });
+
+    document.getElementById('btn-reset-context-sim')?.addEventListener('click', () => {
+      this.simulatedContext = null;
+      this.evaluateAndApplyContextRules();
+      this.showToast('Contexto restaurado a sensores reales', 'info');
     });
 
     // Botones de Red / Cola Offline
@@ -380,6 +399,7 @@ export class AlertaUrbanaApp {
       this.updateOsmIframe(pos.latitude, pos.longitude);
     }
 
+    this.evaluateAndApplyContextRules();
     this.refreshProximityAndLists();
   }
 
@@ -399,7 +419,12 @@ export class AlertaUrbanaApp {
   }
 
   toggleMapPreview(forceState = null) {
-    const pos = this.geoService.currentPosition;
+    if (forceState !== false && this.contextEvaluation && !this.contextEvaluation.capabilities.canOpenLiveMap) {
+      this.showToast('Mapa en vivo deshabilitado por regla de contexto (requiere Internet y GPS)', 'warning');
+      return;
+    }
+
+    const pos = this.simulatedContext?.position || this.geoService.currentPosition;
     if (!pos && forceState !== false) {
       this.showToast('Primero obtén tus coordenadas GPS para centrar el mapa', 'warning');
       this.handleObtainLocation();
@@ -505,7 +530,7 @@ export class AlertaUrbanaApp {
               <p class="text-xs font-medium text-zinc-900 truncate">${this.escapeHtml(r.title)}</p>
               <p class="text-[11px] text-zinc-500 mono">${r.distanceFormatted} ${r.bearing?.cardinal || ''} · ${r.confirmations || 1} confirmaciones</p>
             </div>
-            <button type="button" data-confirm-id="${r.id}" data-confirm-dist="${r.distanceMeters}"
+            <button type="button" data-confirm-id="${this.escapeHtml(r.id)}" data-confirm-dist="${r.distanceMeters}"
               class="btn-quick-confirm shrink-0 text-xs font-semibold text-blue-700">Confirmar</button>
           </div>
         `)
@@ -559,10 +584,15 @@ export class AlertaUrbanaApp {
           : '<span class="text-amber-600">En cola</span>';
         const distCls = r.isWithinDuplicateRadius ? 'text-blue-700 font-semibold' : 'text-zinc-700';
 
-        const mediaHtml = r.media?.dataUrl
+        const safeDataUrl =
+          typeof r.media?.dataUrl === 'string' &&
+          /^data:(image|video)\/[a-zA-Z0-9.+-]+;base64,/.test(r.media.dataUrl)
+            ? r.media.dataUrl
+            : null;
+        const mediaHtml = safeDataUrl
           ? r.media.type === 'video'
-            ? `<video src="${r.media.dataUrl}" controls playsinline class="mt-2 w-full max-h-44 rounded bg-black"></video>`
-            : `<img src="${r.media.dataUrl}" alt="Evidencia" class="mt-2 w-full max-h-44 object-cover rounded" loading="lazy" />`
+            ? `<video src="${safeDataUrl}" controls playsinline class="mt-2 w-full max-h-44 rounded bg-black"></video>`
+            : `<img src="${safeDataUrl}" alt="Evidencia" class="mt-2 w-full max-h-44 object-cover rounded" loading="lazy" />`
           : '';
 
         const mapsUrl = GeolocationService.getMapsUrl(Number(r.latitude), Number(r.longitude));
@@ -587,7 +617,7 @@ export class AlertaUrbanaApp {
               <span class="flex items-center gap-3">
                 ${syncText}
                 <a href="${mapsUrl}" target="_blank" rel="noopener noreferrer" class="text-blue-700 font-medium">Mapa</a>
-                <button type="button" data-confirm-id="${r.id}" data-confirm-dist="${r.distanceMeters ?? 0}"
+                <button type="button" data-confirm-id="${this.escapeHtml(r.id)}" data-confirm-dist="${r.distanceMeters ?? 0}"
                   class="btn-card-confirm text-blue-700 font-semibold">Confirmar (${r.confirmations || 1})</button>
               </span>
             </div>
@@ -609,6 +639,10 @@ export class AlertaUrbanaApp {
    * Captura de Foto integrada con @capacitor/camera y sello de coordenadas GPS.
    */
   async handleCapturePhoto(sourceMode = 'CAMERA') {
+    if (this.contextEvaluation && !this.contextEvaluation.capabilities.canCapturePhoto) {
+      this.showToast(this.contextEvaluation.recommendation, 'warning');
+      return;
+    }
     try {
       const result = await this.mediaService.capturePhoto(sourceMode, this.geoService.currentPosition);
       await this.refreshPermissionBadges();
@@ -626,6 +660,10 @@ export class AlertaUrbanaApp {
    * Captura de Video desde el dispositivo vinculada a las coordenadas actuales.
    */
   async handleCaptureVideo() {
+    if (this.contextEvaluation && !this.contextEvaluation.capabilities.canCaptureVideo) {
+      this.showToast(this.contextEvaluation.recommendation, 'warning');
+      return;
+    }
     try {
       const result = await this.mediaService.captureVideo(this.geoService.currentPosition);
       await this.refreshPermissionBadges();
@@ -634,6 +672,7 @@ export class AlertaUrbanaApp {
         this.showToast('Video de evidencia adjuntado al reporte', 'success');
       }
     } catch (err) {
+      await this.refreshPermissionBadges();
       this.showErrorBanner(err);
     }
   }
@@ -682,82 +721,94 @@ export class AlertaUrbanaApp {
    * Valida y guarda un nuevo reporte ciudadano georreferenciado.
    */
   async handleSubmitReport() {
-    // 1. Verificar que existan coordenadas GPS reales
-    if (!this.geoService.currentPosition) {
-      this.showToast('Obteniendo ubicación GPS antes de registrar el reporte...', 'warning');
-      await this.handleObtainLocation();
-      if (!this.geoService.currentPosition) {
+    if (this.isSubmitting) return;
+    this.isSubmitting = true;
+    try {
+      // 1. Verificar que existan coordenadas GPS reales (o simuladas)
+      if (!this.simulatedContext?.position && !this.geoService.currentPosition) {
+        this.showToast('Obteniendo ubicación GPS antes de registrar el reporte...', 'warning');
+        await this.handleObtainLocation();
+        if (!this.geoService.currentPosition) {
+          return;
+        }
+      }
+
+      const pos = this.simulatedContext?.position || this.geoService.currentPosition;
+      const evaluation = this.evaluateAndApplyContextRules();
+      if (!evaluation.capabilities.canSubmitReport) {
+        this.showToast(evaluation.summary, 'warning');
         return;
       }
-    }
 
-    const pos = this.geoService.currentPosition;
-    const titleInput = document.getElementById('input-title');
-    const descInput = document.getElementById('input-description');
-    const refInput = document.getElementById('input-reference');
-    const overrideChk = document.getElementById('chk-duplicate-override');
+      const titleInput = document.getElementById('input-title');
+      const descInput = document.getElementById('input-description');
+      const refInput = document.getElementById('input-reference');
+      const overrideChk = document.getElementById('chk-duplicate-override');
 
-    const title = titleInput?.value?.trim() || '';
-    const description = descInput?.value?.trim() || '';
-    const reference = refInput?.value?.trim() || '';
+      const title = titleInput?.value?.trim() || '';
+      const description = descInput?.value?.trim() || '';
+      const reference = refInput?.value?.trim() || '';
 
-    if (!title || !description) {
-      this.showToast('Completa el título y la descripción de la incidencia', 'warning');
-      return;
-    }
+      if (!title || !description) {
+        this.showToast('Completa el título y la descripción de la incidencia', 'warning');
+        return;
+      }
 
-    // 2. Validar geocerca antiduplicados
-    const dupCheck = this.proximityEngine.checkPotentialDuplicates(
-      this.syncManager.getReports(),
-      pos,
-      this.selectedCategory
-    );
-
-    if (dupCheck.nearbyInRadius.length > 0 && !overrideChk?.checked) {
-      this.showToast(
-        `Hay un reporte a menos de ${dupCheck.radiusMeters} m. Confírmalo con "+1" o marca la casilla de confirmación.`,
-        'warning'
+      // 2. Validar geocerca antiduplicados
+      const dupCheck = this.proximityEngine.checkPotentialDuplicates(
+        this.syncManager.getReports(),
+        pos,
+        this.selectedCategory
       );
-      document.getElementById('dup-override-wrapper')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
+
+      if (dupCheck.nearbyInRadius.length > 0 && !overrideChk?.checked) {
+        this.showToast(
+          `Hay un reporte a menos de ${dupCheck.radiusMeters} m. Confírmalo con "+1" o marca la casilla de confirmación.`,
+          'warning'
+        );
+        document.getElementById('dup-override-wrapper')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+
+      // 3. Validar que cuente con foto o video de evidencia
+      if (!this.mediaService.currentMedia) {
+        this.showToast('Captura una foto o video de evidencia (Paso 2) para respaldar el reporte', 'warning');
+        document.getElementById('btn-capture-photo')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+
+      const saved = await this.syncManager.createReport({
+        category: this.selectedCategory,
+        title,
+        description,
+        reference,
+        latitude: pos.latitude,
+        longitude: pos.longitude,
+        accuracy: pos.accuracy,
+        duplicateOverride: Boolean(overrideChk?.checked),
+        media: this.mediaService.currentMedia
+      });
+
+      // Limpiar formulario y evidencia
+      if (titleInput) titleInput.value = '';
+      if (descInput) descInput.value = '';
+      if (refInput) refInput.value = '';
+      if (overrideChk) overrideChk.checked = false;
+      this.mediaService.clearMedia();
+      this.renderMediaPreview();
+
+      this.refreshProximityAndLists();
+
+      const syncMsg =
+        saved.syncState === 'synced'
+          ? `Reporte ${saved.id} georreferenciado y sincronizado`
+          : `Reporte ${saved.id} guardado en cola Offline (se enviará al reconectar)`;
+
+      this.showToast(syncMsg, 'success');
+      this.switchTab('cercanos');
+    } finally {
+      this.isSubmitting = false;
     }
-
-    // 3. Validar que cuente con foto o video de evidencia
-    if (!this.mediaService.currentMedia) {
-      this.showToast('Captura una foto o video de evidencia (Paso 2) para respaldar el reporte', 'warning');
-      document.getElementById('btn-capture-photo')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return;
-    }
-
-    const saved = await this.syncManager.createReport({
-      category: this.selectedCategory,
-      title,
-      description,
-      reference,
-      latitude: pos.latitude,
-      longitude: pos.longitude,
-      accuracy: pos.accuracy,
-      duplicateOverride: Boolean(overrideChk?.checked),
-      media: this.mediaService.currentMedia
-    });
-
-    // Limpiar formulario y evidencia
-    if (titleInput) titleInput.value = '';
-    if (descInput) descInput.value = '';
-    if (refInput) refInput.value = '';
-    if (overrideChk) overrideChk.checked = false;
-    this.mediaService.clearMedia();
-    this.renderMediaPreview();
-
-    this.refreshProximityAndLists();
-
-    const syncMsg =
-      saved.syncState === 'synced'
-        ? `Reporte ${saved.id} georreferenciado y sincronizado`
-        : `Reporte ${saved.id} guardado en cola Offline (se enviará al reconectar)`;
-
-    this.showToast(syncMsg, 'success');
-    this.switchTab('cercanos');
   }
 
   /**
@@ -889,6 +940,133 @@ export class AlertaUrbanaApp {
       dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400';
       label.textContent = status.forceOfflineMode ? 'Offline (prueba)' : 'Sin red';
     }
+
+    this.evaluateAndApplyContextRules();
+  }
+
+  /**
+   * Evalua las reglas dependientes del contexto (zona, Internet y precision GPS)
+   * y actualiza el comportamiento de la interfaz en tiempo real.
+   */
+  evaluateAndApplyContextRules() {
+    const position = this.simulatedContext ? this.simulatedContext.position : this.geoService.currentPosition;
+    const isOnline = this.simulatedContext ? this.simulatedContext.isOnline : this.syncManager.isOnline();
+
+    const evaluation = this.contextRules.evaluate({ position, isOnline });
+    this.contextEvaluation = evaluation;
+    const { rule, severity, context, summary, recommendation, capabilities } = evaluation;
+
+    const panel = document.getElementById('context-rules-panel');
+    const badge = document.getElementById('ctx-rule-badge');
+    const title = document.getElementById('ctx-rule-title');
+    const summaryEl = document.getElementById('ctx-rule-summary');
+    const recEl = document.getElementById('ctx-rule-recommendation');
+    const simInd = document.getElementById('ctx-sim-indicator');
+    const varZone = document.getElementById('ctx-var-zone');
+    const varNet = document.getElementById('ctx-var-net');
+    const varGps = document.getElementById('ctx-var-gps');
+
+    const borderBySeverity = {
+      success: 'border-green-600',
+      warning: 'border-amber-500',
+      error: 'border-red-600'
+    };
+    const badgeBySeverity = {
+      success: 'bg-green-100 text-green-800',
+      warning: 'bg-amber-100 text-amber-900',
+      error: 'bg-red-100 text-red-800'
+    };
+
+    if (panel) {
+      panel.className = `bg-white rounded p-3.5 border-l-4 ${borderBySeverity[severity] || 'border-zinc-400'} space-y-2`;
+    }
+    if (badge) {
+      badge.textContent = rule.id;
+      badge.className = `mono text-[10px] font-semibold px-1.5 py-0.5 rounded ${badgeBySeverity[severity] || 'bg-zinc-200 text-zinc-800'}`;
+    }
+    if (title) title.textContent = rule.name;
+    if (summaryEl) summaryEl.textContent = summary;
+    if (recEl) recEl.textContent = recommendation;
+    if (simInd) simInd.classList.toggle('hidden', !this.simulatedContext);
+
+    if (varZone) {
+      varZone.textContent = !context.hasGps
+        ? 'Sin GPS'
+        : context.inCoverageZone
+          ? 'En cobertura'
+          : 'Fuera de zona';
+    }
+    if (varNet) {
+      varNet.textContent = context.isOnline ? 'En linea' : 'Sin red';
+    }
+    if (varGps) {
+      varGps.textContent = !context.hasGps
+        ? 'Pendiente'
+        : context.gpsAccuracyMeters !== null
+          ? `+/- ${context.gpsAccuracyMeters} m`
+          : 'Fijado';
+    }
+
+    // Aplicar capacidades dinamicas sobre controles de la aplicacion
+    const toggleControl = (id, enabled) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.disabled = !enabled;
+      el.classList.toggle('opacity-40', !enabled);
+      el.classList.toggle('cursor-not-allowed', !enabled);
+    };
+
+    toggleControl('btn-capture-photo', capabilities.canCapturePhoto);
+    toggleControl('btn-pick-gallery', capabilities.canCapturePhoto);
+    toggleControl('btn-capture-video', capabilities.canCaptureVideo);
+    toggleControl('btn-toggle-map', capabilities.canOpenLiveMap);
+    toggleControl('btn-submit-report', capabilities.canSubmitReport);
+
+    const submitBtn = document.getElementById('btn-submit-report');
+    if (submitBtn) {
+      submitBtn.textContent = capabilities.submitButtonLabel;
+    }
+
+    if (!capabilities.canOpenLiveMap && this.isMapOpen) {
+      this.toggleMapPreview(false);
+    }
+
+    return evaluation;
+  }
+
+  /**
+   * Simula escenarios de contexto predefinidos desde la pestana Sistema para pruebas y demostracion.
+   */
+  triggerSimulatedContext(scenario) {
+    const scenarios = {
+      R1: {
+        position: { latitude: 19.432608, longitude: -99.133209, accuracy: 8, timestamp: Date.now() },
+        isOnline: true
+      },
+      R2: {
+        position: { latitude: 19.432608, longitude: -99.133209, accuracy: 12, timestamp: Date.now() },
+        isOnline: false
+      },
+      R3: {
+        position: { latitude: 20.659698, longitude: -103.349609, accuracy: 10, timestamp: Date.now() },
+        isOnline: true
+      },
+      R4: {
+        position: { latitude: 19.432608, longitude: -99.133209, accuracy: 120, timestamp: Date.now() },
+        isOnline: true
+      }
+    };
+
+    const chosen = scenarios[scenario];
+    if (!chosen) {
+      this.simulatedContext = null;
+      this.evaluateAndApplyContextRules();
+      return;
+    }
+
+    this.simulatedContext = chosen;
+    const evaluation = this.evaluateAndApplyContextRules();
+    this.showToast(`Escenario ${evaluation.rule.id}: ${evaluation.rule.name}`, evaluation.severity === 'error' ? 'warning' : 'info');
   }
 
   showToast(message, type = 'info') {
